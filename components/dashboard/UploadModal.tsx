@@ -153,11 +153,13 @@ export default function UploadModal({ isOpen, onClose, onUploadSuccess }: Upload
       const apiBaseUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000/api';
       let settled = false;
       let currentStage = '';
+      let attempts = 0;
+      let restPollTimer: ReturnType<typeof setInterval> | null = null;
 
       const settle = (fn: () => void) => {
         if (settled) return;
         settled = true;
-        clearInterval(restPollTimer);
+        if (restPollTimer) clearInterval(restPollTimer);
         eventSource.close();
         fn();
       };
@@ -169,9 +171,11 @@ export default function UploadModal({ isOpen, onClose, onUploadSuccess }: Upload
 
       eventSource.onmessage = (event) => {
         if (event.data === '[DONE]') {
-          settle(() => { setUnifiedProgress(100); setUnifiedStageLabel("You're all set! Opening your workspace..."); resolve(); });
-          return;
-        }
+        // The REST status endpoint is authoritative for readiness. SSE may close
+        // before the worker has persisted the final document status.
+        eventSource.close();
+        return;
+      }
 
         try {
           const parsed = JSON.parse(event.data);
@@ -180,9 +184,7 @@ export default function UploadModal({ isOpen, onClose, onUploadSuccess }: Upload
           const status = parsed.status;
           const stage = parsed.stage;
 
-          if (status === 'ready') {
-            settle(() => { setUnifiedProgress(100); setUnifiedStageLabel("You're all set! Opening your workspace..."); resolve(); });
-          } else if (status === 'failed') {
+          if (status === 'failed') {
             settle(() => reject(new Error('Document analysis failed. Please verify the content and try again.')));
           } else if (stage) {
             // Stage update: jump to stage floor
@@ -211,10 +213,16 @@ export default function UploadModal({ isOpen, onClose, onUploadSuccess }: Upload
       // This fixes the "stuck at 55%" race condition where the worker publishes
       // progress events before the frontend's SSE subscription is established.
       // If the worker raced ahead, the REST poll immediately catches the real stage.
-      const restPollTimer = setInterval(async () => {
+      const checkStatus = async () => {
         if (settled) return;
+        attempts += 1;
+        if (attempts > 120) {
+          settle(() => reject(new Error('Document analysis is taking longer than expected. Please try again.')));
+          return;
+        }
+
         try {
-          const res = await api.get<any>(`/documents/${docId}/status`);
+          const res = await api.get<any>(`/documents/${docId}/status`, { cache: 'no-store' });
           const dbStage = res.processingStage;
           const dbStatus = res.processingStatus;
 
@@ -231,7 +239,10 @@ export default function UploadModal({ isOpen, onClose, onUploadSuccess }: Upload
         } catch {
           // REST poll failure is non-fatal — SSE will still deliver if connected
         }
-      }, 4000);
+      };
+
+      restPollTimer = setInterval(checkStatus, 3000);
+      void checkStatus();
     });
   };
 
@@ -392,61 +403,75 @@ export default function UploadModal({ isOpen, onClose, onUploadSuccess }: Upload
 
         if (cached) {
           // Instant cache hit — skip upload entirely
-          setUnifiedProgress(85);
-          setUnifiedStageLabel('Found your document! Loading it instantly...');
-          const sessionRes = await api.post<any>('/sessions/start', { documentId, mode: 'understand' });
-          if (sessionRes.sessionId) {
-            setUnifiedProgress(100);
-            setUnifiedStageLabel("You're all set! Opening your workspace...");
-            setTimeout(() => { onUploadSuccess(sessionRes.sessionId); onClose(); resetForm(); }, 800);
-            return;
-          } else {
-            throw new Error('No session ID returned from study initialization.');
-          }
+          setUnifiedProgress(50);
+          setUnifiedStageLabel('Found your document! Verifying it is ready...');
         }
 
-        // Animate progress during single PUT
-        setUnifiedStageLabel('Uploading your document...');
-        uploadTimer = setInterval(() => {
-          setUnifiedProgress(prev => {
-            if (prev < 45) return prev + 2;
-            if (uploadTimer) clearInterval(uploadTimer);
-            return prev;
+        if (!cached) {
+          // Animate progress during single PUT
+          setUnifiedStageLabel('Uploading your document...');
+          uploadTimer = setInterval(() => {
+            setUnifiedProgress(prev => {
+              if (prev < 45) return prev + 2;
+              if (uploadTimer) clearInterval(uploadTimer);
+              return prev;
+            });
+          }, 150);
+
+          if (!uploadUrl) throw new Error('No upload URL returned from server.');
+
+          const uploadResponse = await fetch(uploadUrl, {
+            method: 'PUT',
+            body: file,
+            headers: { 'Content-Type': file.type },
           });
-        }, 150);
 
-        if (!uploadUrl) throw new Error('No upload URL returned from server.');
+          clearInterval(uploadTimer);
+          uploadTimer = null;
 
-        const uploadResponse = await fetch(uploadUrl, {
-          method: 'PUT',
-          body: file,
-          headers: { 'Content-Type': file.type },
-        });
+          if (!uploadResponse.ok) throw new Error('Direct-to-cloud file streaming failed.');
 
-        clearInterval(uploadTimer);
-        uploadTimer = null;
-
-        if (!uploadResponse.ok) throw new Error('Direct-to-cloud file streaming failed.');
-
-        await api.post('/documents/confirm-upload', { documentId, fileHash });
+          await api.post('/documents/confirm-upload', { documentId, fileHash });
+        }
       }
 
       // ── POST-UPLOAD: common to both paths ──────────────────────────────────
       const documentId = mpDocumentId!;
 
       setUnifiedProgress(50);
-      setUnifiedStageLabel('Creating your study space...');
+      setUnifiedStageLabel('Checking your document status...');
       setUploading(false);
       setAnalyzing(true);
 
-      const sessionRes = await api.post<any>('/sessions/start', { documentId, mode: 'understand' });
+      // Do not create a session until extraction has completed. The backend
+      // intentionally rejects premature starts with 409/400 to prevent empty
+      // study sessions from being created.
+      await pollIngestionStatus(documentId);
+
+      setUnifiedStageLabel('Creating your study space...');
+      let sessionRes: { sessionId?: string };
+      try {
+        sessionRes = await api.post<{ sessionId?: string }>('/sessions/start', { documentId, mode: 'understand' });
+      } catch (err: unknown) {
+        const status = typeof err === 'object' && err !== null && 'status' in err
+          ? (err as { status?: number }).status
+          : undefined;
+        if (status !== 409) throw err;
+
+        // A worker/database race can briefly outlive the ready status response.
+        // Re-check readiness instead of treating the conflict as an upload error.
+        setUnifiedStageLabel('Finishing document preparation...');
+        await pollIngestionStatus(documentId);
+        sessionRes = await api.post<{ sessionId?: string }>('/sessions/start', { documentId, mode: 'understand' });
+      }
+
       if (sessionRes.sessionId) {
+        const sessionId = sessionRes.sessionId;
         setUnifiedProgress(52);
         setUnifiedStageLabel('Waking up your AI tutor...');
-        await pollIngestionStatus(documentId);
         setUnifiedProgress(100);
         setUnifiedStageLabel("You're all set! Opening your workspace...");
-        setTimeout(() => { onUploadSuccess(sessionRes.sessionId); onClose(); resetForm(); }, 800);
+        setTimeout(() => { onUploadSuccess(sessionId); onClose(); resetForm(); }, 800);
       } else {
         throw new Error('No session ID returned from study initialization.');
       }
