@@ -9,6 +9,11 @@ export interface Document {
   id: string;
   _id?: string;
   title: string;
+  /** Upload-session state (backend Document model). 'presigned' means the
+   *  upload was started but never confirmed — useDocuments hides those
+   *  rows so an interrupted upload never shows as a library card. Docs
+   *  created before this field existed have no value and are shown. */
+  uploadState?: 'presigned' | 'completed' | 'aborted';
   type: 'pdf' | 'image' | 'audio' | 'text';
   processingStatus: 'pending' | 'processing' | 'ready' | 'failed';
   processingStage?: string;

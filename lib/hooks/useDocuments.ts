@@ -39,7 +39,18 @@ export function useDocuments(): UseDocumentsReturn {
     try {
       const res = await api.get<any>('/documents');
       const docList: Document[] = Array.isArray(res) ? res : (res.documents ?? []);
-      setDocuments(docList);
+      // The backend's GET /documents does NOT filter by upload state — it
+      // returns every document row, including ones whose upload was never
+      // confirmed (uploadState 'presigned' / 'aborted'). A row is created
+      // at presign time, so an interrupted upload would otherwise show up
+      // as a library card before any file exists for it. Hide those here,
+      // in the single shared list source used by /home and /library.
+      // Docs without the field (created before uploadState existed) are
+      // kept: only an explicit unconfirmed state hides a card.
+      const confirmedDocs = docList.filter(
+        (d) => d.uploadState === 'completed' || d.uploadState == null,
+      );
+      setDocuments(confirmedDocs);
     } catch (err) {
       console.error('[useDocuments] Failed to fetch documents:', err);
     } finally {
