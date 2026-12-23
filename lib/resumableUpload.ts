@@ -8,14 +8,23 @@
  *  2. localStorage persistence of an in-progress upload session, plus the
  *     client for GET /api/documents/:id/upload-status.
  *
- * Backend contract (braudle-backend, branch `feature/resumable-uploads` —
- * NOT yet on the backend at the time this was written, so the frontend codes
- * against the contract below and treats a 404 / "no session" answer as
- * "start a fresh upload"):
+ * Backend contract (braudle-backend, branch `feature/resumable-uploads`,
+ * verified live at commit 245dc2d8 — GET /:id/upload-status exists there):
  *   GET /api/documents/:id/upload-status  (JWT, ownership checked)
- *     -> { uploadId, fileKey, parts: [{ partNumber, etag }],   // parts R2 already has
- *          totalParts, uploadState, processingStatus }
- *     -> or a clear "no active session" response (404, or uploadId null).
+ *     -> { uploadId,            // == multipartUploadId, null when none
+ *          fileKey,
+ *          uploadedParts: [{ partNumber, etag, size, lastModified }],
+ *          uploadedPartNumbers: number[],
+ *          missingPartNumbers: number[],   // only when totalParts is known
+ *          totalParts, totalPartsKnown,
+ *          uploadState, processingStatus,
+ *          hasActiveSession, sessionExpired, resumable }
+ *     -> 404 when the document does not exist / is not yours.
+ *     "No session" is a 200 with hasActiveSession false (e.g. R2 dropped
+ *     the session: sessionExpired true) — the caller starts a fresh upload.
+ *   The frontend also sends `totalParts` at multipart initiate time so the
+ *   server can compute missingPartNumbers; the client falls back to its own
+ *   count when the server does not know it.
  *   POST /documents/multipart/presign-parts is re-callable for missing
  *   parts only, and complete / confirm-upload are idempotent, so resuming
  *   can safely re-run them.
@@ -220,11 +229,15 @@ export interface UploadStatusResponse {
   fileKey: string | null;
   /** Parts R2 already has (part numbers + ETags). */
   parts: CompletedPart[];
+  /** Server-computed missing part numbers, when the server knows totalParts. */
+  missingPartNumbers: number[] | null;
   /** Total parts, when the server knows it. */
   totalParts: number | null;
   uploadState: string | null;
   processingStatus: string | null;
   hasActiveSession: boolean;
+  /** True when R2 no longer has the multipart session (nothing to resume). */
+  sessionExpired: boolean;
 }
 
 /**
@@ -252,11 +265,15 @@ export async function fetchUploadStatus(
     throw err;
   }
 
-  const rawParts: unknown[] = Array.isArray(res?.parts)
-    ? res.parts
-    : Array.isArray(res?.completedParts)
-      ? res.completedParts
-      : [];
+  // Real backend field is `uploadedParts`; `parts` / `completedParts` are
+  // kept as fallbacks for the earlier contract draft.
+  const rawParts: unknown[] = Array.isArray(res?.uploadedParts)
+    ? res.uploadedParts
+    : Array.isArray(res?.parts)
+      ? res.parts
+      : Array.isArray(res?.completedParts)
+        ? res.completedParts
+        : [];
   const parts: CompletedPart[] = rawParts
     .filter(
       (p): p is { partNumber: number; etag?: unknown } =>
@@ -279,6 +296,9 @@ export async function fetchUploadStatus(
     uploadId,
     fileKey: res?.fileKey ?? null,
     parts,
+    missingPartNumbers: Array.isArray(res?.missingPartNumbers)
+      ? res.missingPartNumbers.filter((n: unknown) => typeof n === 'number')
+      : null,
     totalParts:
       typeof res?.totalParts === 'number'
         ? res.totalParts
@@ -288,5 +308,6 @@ export async function fetchUploadStatus(
     uploadState,
     processingStatus: res?.processingStatus ?? null,
     hasActiveSession: Boolean(hasActiveSession),
+    sessionExpired: res?.sessionExpired === true,
   };
 }

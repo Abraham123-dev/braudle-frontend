@@ -511,12 +511,18 @@ export default function UploadModal({ isOpen, onClose, onUploadSuccess }: Upload
         setUnifiedProgress(5);
         setUnifiedStageLabel('Getting your file ready...');
 
+        // 2. Split file into 5MB chunks (count needed up front: the server
+        //    stores totalParts at initiate so upload-status can report the
+        //    missing part numbers on resume).
+        const totalChunks = Math.ceil(f.size / CHUNK_SIZE);
+        const partNumbers = Array.from({ length: totalChunks }, (_, i) => i + 1);
+
         // 1. Initiate multipart session + compute hash in parallel
         const [buffer, initiateRes] = await Promise.all([
           f.arrayBuffer(),
           api.post<{ documentId: string; uploadId: string; fileKey: string }>(
             '/documents/multipart/initiate',
-            { filename: f.name, contentType: f.type, title: t, subject: s }
+            { filename: f.name, contentType: f.type, title: t, subject: s, totalParts: totalChunks }
           ),
         ]);
 
@@ -525,10 +531,6 @@ export default function UploadModal({ isOpen, onClose, onUploadSuccess }: Upload
           .map(b => b.toString(16).padStart(2, '0')).join('');
 
         documentId = initiateRes.documentId;
-
-        // 2. Split file into 5MB chunks
-        const totalChunks = Math.ceil(f.size / CHUNK_SIZE);
-        const partNumbers = Array.from({ length: totalChunks }, (_, i) => i + 1);
 
         // Persist the session BEFORE any part goes up, so an interruption
         // at any point can be resumed.
@@ -737,8 +739,12 @@ export default function UploadModal({ isOpen, onClose, onUploadSuccess }: Upload
         .map(([partNumber, etag]) => ({ partNumber, etag }))
         .sort((a, b) => a.partNumber - b.partNumber);
       const done = new Set(completedParts.map((p) => p.partNumber));
-      const missing = Array.from({ length: totalParts }, (_, i) => i + 1)
-        .filter((n) => !done.has(n));
+      // Prefer the server's missingPartNumbers when it knows totalParts
+      // (it lists R2 directly); otherwise compute the missing set locally.
+      const missing = status.totalParts !== null && status.missingPartNumbers !== null
+        ? status.missingPartNumbers.filter((n) => n >= 1 && n <= totalParts && !done.has(n))
+        : Array.from({ length: totalParts }, (_, i) => i + 1)
+            .filter((n) => !done.has(n));
 
       const resumedSession: ResumableUploadSession = {
         ...session,
